@@ -1,3 +1,7 @@
+import pytest
+
+pytest.importorskip("torch")
+
 from tensorfold.families.deepseek_v41.cuda.weights import markov_name
 
 
