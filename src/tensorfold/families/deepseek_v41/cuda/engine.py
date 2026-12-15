@@ -187,6 +187,7 @@ class DsEngine:
                 from .multi import Link, Watchdog
 
                 self.multi.watch = Watchdog(self.model.comm.nccl, nccl.store, rank=rank, world=world, host=master)
+                self.multi.watch.room_fn = lambda: self.mem_room(self.multi._host_room())
                 if rank == 0:
                     self.multi.link = Link(nccl.store, rank=0, world=world, host=master)
             if rank == 0:
@@ -195,6 +196,7 @@ class DsEngine:
                 self.scheduler = Scheduler(self.multi, max_streams=int(parallel))
                 print(f"[tensorfold] --parallel {int(parallel)}: {int(parallel)} streams share one window of "
                       f"{self.multi.extents.total} tokens (an extent each)", flush=True)
+        self.mem_total = self.mem_ceiling = None
         self._memory_ceiling()
         memtrace.start(rank)
         if rank == 0:
@@ -254,11 +256,13 @@ class DsEngine:
             print(f"[tensorfold] rank {self.rank}: NCCL settings by default: "
                   + " ".join(f"{k}={v}" for k, v in done.items()), flush=True)
 
-    def _memory_ceiling(self) -> None:
+    def _memory_ceiling(self, raise_only: bool = False) -> None:
         """After the warm-up, torch may grow only while the host keeps TF_DS_MEM_FLOOR_GIB (default 2; 0: no ceiling)
         available: a step that would need more fails with CUDA's out-of-memory error (that request fails, the lane's
         watchdog restarts it if a rank broke) instead of the kernel's OOM killer, which on a unified-memory GB10 took
-        the user's systemd manager, and its restart started every enabled user unit."""
+        the user's systemd manager, and its restart started every enabled user unit. With ``raise_only`` (before an
+        admission, after streams end) the ceiling only rises, to what the host can give now: one fixed at the warm-up
+        kept a rank 1.6 GiB over its weights while the node later had 3 to 5 GiB free, and long prompts broke the lane."""
 
         floor = float(os.environ.get("TF_DS_MEM_FLOOR_GIB") or 2.0)
         if floor <= 0:
@@ -268,13 +272,29 @@ class DsEngine:
             available = int(info["MemAvailable"].split()[0]) * 1024
         except (OSError, KeyError, ValueError):
             return
-        torch.cuda.synchronize()
-        total = torch.cuda.mem_get_info()[1]
+        if not raise_only:
+            torch.cuda.synchronize()
+        if self.mem_total is None:
+            self.mem_total = torch.cuda.mem_get_info()[1]
         reserved = torch.cuda.memory_reserved()
         ceiling = reserved + max(0, available - int(floor * 2**30))
-        torch.cuda.set_per_process_memory_fraction(min(1.0, ceiling / total))
+        if raise_only and (self.mem_ceiling is None or ceiling < self.mem_ceiling + 2**28):
+            return                                       # (rises by a quarter GiB at least: no churn, no log flood)
+        self.mem_ceiling = ceiling
+        torch.cuda.set_per_process_memory_fraction(min(1.0, ceiling / self.mem_total))
         print(f"[tensorfold] rank {self.rank}: allocator ceiling {ceiling / 2**30:.1f} GiB (holds "
               f"{reserved / 2**30:.1f}, host available {available / 2**30:.1f}, floor {floor:.1f})", flush=True)
+
+    def mem_room(self, host: int) -> int:
+        """Bytes a step may still take on this rank: the host's ``host`` bytes over the floor, and under the allocator
+        ceiling (as ``_memory_ceiling(raise_only=True)`` would set it now); the smaller of the two."""
+
+        floor = int(float(os.environ.get("TF_DS_MEM_FLOOR_GIB") or 2.0) * 2**30)
+        room = host - floor
+        if self.mem_ceiling is not None and host >= 0:
+            reserved, allocated = torch.cuda.memory_reserved(), torch.cuda.memory_allocated()
+            room = min(room, max(self.mem_ceiling, reserved + max(0, host - floor)) - allocated)
+        return room
 
     def warm(self) -> None:
         """Same steps on every rank, in the same order (prefills and graph captures issue real collectives)."""

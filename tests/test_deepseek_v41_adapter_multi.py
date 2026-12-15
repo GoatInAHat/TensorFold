@@ -70,7 +70,8 @@ def decoder(multi, spill, root, *, nonce="run1", held=("a", "b")):
     holds = {(1, KEY_A) if "a" in held else None, (2, KEY_B) if "b" in held else None}
     e = SimpleNamespace(rank=0, world=1, drafter=None, eos=(1,), replay_mode=False, prefill_steps=prefill_steps,
                         _sample=lambda last, pos, sampling: [7],
-                        adapter_ok=lambda r: r is None or (r.slot, r.key) in holds)
+                        adapter_ok=lambda r: r is None or (r.slot, r.key) in holds,
+                        _memory_ceiling=lambda raise_only=False: None)
     md = object.__new__(multi.MultiDecoder)
     md.e, md.pool, md.dpool, md.cap = e, pool, None, pool.cap
     md.m = SimpleNamespace(cfg=SimpleNamespace(window=128, compress_ratios=[4, 128, 1, 1], n_layers=LAYERS),

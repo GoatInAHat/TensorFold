@@ -42,6 +42,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 
@@ -328,6 +329,8 @@ class Watchdog:
         self.comm, self.rank, self.world, self.timeout, self.every = comm, rank, world, timeout, every
         self.broken: str | None = None
         self.busy: float | None = None
+        self.room_fn = None                              # a follower's room (bytes), sent with each heartbeat
+        self.peer_room: dict[int, tuple[int, float]] = {}   # on rank 0: each follower's last room and when
         self.lock = threading.Lock()
         self.socks: list = []
         if rank == 0:
@@ -356,20 +359,33 @@ class Watchdog:
         while self.broken is None:
             with self.lock:
                 socks = list(self.socks)
+            beat = b"H"
+            if self.rank != 0 and self.room_fn is not None:
+                try:
+                    beat += b"R%d;" % int(self.room_fn())  # digits only: never the abort byte
+                except Exception:                        # noqa: BLE001  (no report: rank 0 goes by its own room)
+                    pass
             for sock in socks:
                 try:
-                    sock.sendall(b"H")
+                    sock.sendall(beat)
                 except OSError:
                     pass
             time.sleep(self.every)
 
     def _listen(self, sock, peer: int) -> None:
         sock.settimeout(self.timeout)
+        tail = b""
         while self.broken is None:
             try:
-                got = sock.recv(64)
+                got = sock.recv(256)
             except OSError:
                 got = b""
+            if got and self.rank == 0:
+                tail = (tail + got)[-512:]
+                rooms = re.findall(rb"R(-?\d+);", tail)
+                if rooms:
+                    self.peer_room[peer] = (int(rooms[-1]), time.monotonic())
+                    tail = tail[tail.rindex(b";") + 1:]
             if not got:
                 self.abort(f"rank {peer} stopped answering" if self.rank == 0 else "rank 0 stopped answering")
                 return
@@ -640,14 +656,23 @@ class MultiDecoder:
         floor = float(os.environ.get("TF_DS_MEM_FLOOR_GIB") or 2.0)
         if floor <= 0:
             return
-        room, need = self._host_room(), int((floor + ADMIT_GIB) * 2**30)
-        if 0 <= room < need:
-            now = time.monotonic()
+        self.e._memory_ceiling(raise_only=True)
+        host = self._host_room()
+        if host < 0:
+            return
+        rooms = {0: self.e.mem_room(host)}
+        now = time.monotonic()
+        if self.watch is not None:                       # each follower's, from its heartbeats (a fresh one only)
+            rooms.update({p: r for p, (r, t) in list(self.watch.peer_room.items()) if now - t < 5.0})
+        rank, room = min(rooms.items(), key=lambda kv: kv[1])
+        need = int(ADMIT_GIB * 2**30)
+        if room < need:
             if now - self.gate_log > 10.0:
                 self.gate_log = now
-                print(f"[tensorfold] admission waits for a live stream: host room {room / 2**30:.2f} GiB under "
-                      f"{need / 2**30:.2f} (floor {floor:.1f} + {ADMIT_GIB:.1f}), {self.live()} live", flush=True)
-            raise NoRoom("the host is short of memory for another stream now")
+                print(f"[tensorfold] admission waits for a live stream: rank {rank}'s room {room / 2**30:.2f} GiB "
+                      f"under {ADMIT_GIB:.1f} (over a {floor:.1f} GiB floor, under its allocator ceiling), "
+                      f"{self.live()} live", flush=True)
+            raise NoRoom("a rank is short of memory for another stream now")
 
     def _send(self, op: list) -> None:
         self._alive()
@@ -1735,6 +1760,7 @@ class MultiDecoder:
                                adapter=AdapterRef(int(held[0][0]), str(held[0][1])) if held else None)
                     s.emit = lambda new: None
                     s.keys = None
+                    self.e._memory_ceiling(raise_only=True)
                     self._admit(s, int(index), list(positions), reuse)
                 elif kind == "fill":
                     self._fill(next(f for f in self.filling if f.sid == int(op[1])))
@@ -1744,6 +1770,7 @@ class MultiDecoder:
                     if len(op) > 3 and op[3]:
                         self.spill_nonce = str(op[3])    # rank 0's name for this run's spilled prompts
                     self._finish([int(x) for x in op[1]], [int(x) for x in op[2]])
+                    self.e._memory_ceiling(raise_only=True)
                 elif kind == "drop":
                     self._drop()
             except OutOfStep as exc:
