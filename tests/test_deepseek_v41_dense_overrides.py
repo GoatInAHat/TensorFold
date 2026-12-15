@@ -160,13 +160,13 @@ def test_scaled_engram_keeps_exl3_parts(tmp_path, source, dtype):
 
 @pytest.mark.parametrize("dtype,shape,extra", [
     (torch.float8_e4m3fn, (128, 256), None),
-    (torch.float16, (128, 256), None),
+    (torch.float32, (128, 256), None),
     (torch.bfloat16, (256,), None),
     (torch.bfloat16, (128, 256), "scale"),
     (torch.bfloat16, (128, 256), "trellis"),
 ])
-def test_dense_requires_one_bf16_matrix(tmp_path, dtype, shape, extra):
-    """Only a BF16 matrix without EXL3 or scale parts selects the dense path."""
+def test_dense_requires_one_16_bit_matrix(tmp_path, dtype, shape, extra):
+    """Only a BF16 or F16 matrix without EXL3 or scale parts selects the dense path."""
 
     prefix = "layers.10.attn.wo_b"
     tensors = {prefix + ".weight": torch.ones(shape).to(dtype)}
@@ -176,6 +176,17 @@ def test_dense_requires_one_bf16_matrix(tmp_path, dtype, shape, extra):
 
     shards = W.Shards(tmp_path)
     assert not W.is_dense(shards, prefix)
+    shards.close()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_a_16_bit_matrix_alone_is_dense(tmp_path, dtype):
+    """The 1214 EXL3 release keeps the indexer wk and the Engram wkv as F16 matrices: they load on the dense path."""
+
+    prefix = "layers.10.engram.wkv"
+    _write(tmp_path / "model.safetensors", {prefix + ".weight": torch.ones((128, 256)).to(dtype)})
+    shards = W.Shards(tmp_path)
+    assert W.is_dense(shards, prefix)
     shards.close()
 
 

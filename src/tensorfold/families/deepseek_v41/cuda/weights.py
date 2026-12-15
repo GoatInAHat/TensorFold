@@ -29,7 +29,8 @@ from .hostenv import drop_page_cache, meminfo_gib, release_enabled
 
 @dataclass
 class DenseLinear:
-    """A dense BF16 matrix. The source layout is [output, input]."""
+    """A dense BF16 matrix (F16 checkpoint matrices are widened to BF16 at load). The source layout is [output,
+    input]."""
 
     weight: torch.Tensor
 
@@ -315,10 +316,11 @@ def _codebook(sh: Shards, prefix: str) -> str:
 
 
 def is_dense(sh: Shards, prefix: str) -> bool:
-    """True for a BF16 matrix without EXL3 or scale parts."""
+    """True for a BF16 or F16 matrix without EXL3 or scale parts (ExLlamaV3 1.7 keeps the 1214 indexer wk and Engram
+    wkv unquantized in F16)."""
 
     entry = sh.entries.get(f"{prefix}.weight")
-    return (entry is not None and entry[2]["dtype"] == "BF16" and len(entry[2]["shape"]) == 2
+    return (entry is not None and entry[2]["dtype"] in ("BF16", "F16") and len(entry[2]["shape"]) == 2
             and f"{prefix}.trellis" not in sh and f"{prefix}.scale" not in sh)
 
 
@@ -368,7 +370,7 @@ def linear(sh: Shards, prefix: str, cols=None, rows=None) -> Exl3Linear | DenseL
                 weight = weight[cols[0]:cols[1]]
             if rows is not None:
                 weight = weight[:, rows[0]:rows[1]]
-            return weight.contiguous()
+            return weight.to(torch.bfloat16).contiguous()
 
         return DenseLinear(_kept(sh, key, load).cuda())
     tr, suh, svh, cb = exl3_parts(sh, prefix, cols, rows)
@@ -396,14 +398,14 @@ class Layer:
     comp_norm: torch.Tensor | None = None
     idx_wq_b: Exl3Linear | None = None
     idx_proj: torch.Tensor | None = None     # [idx_heads, d] f32
-    idx_wk: Exl3Linear | None = None
+    idx_wk: Exl3Linear | DenseLinear | None = None
     idx_k_norm: torch.Tensor | None = None
     gate_w: torch.Tensor | None = None       # [E, d] f32
     gate_b: torch.Tensor | None = None       # [E] f32
     gate_b_vl: torch.Tensor | None = None    # [E] f32: the bias image-span tokens pick experts with (attach_vl_bias)
     experts: object = None                   # Exl3RoutedExperts: routed experts, and usually the shared expert
     shared: tuple | None = None              # (w1, w3, w2) when the shared expert cannot join the EXL3 pack
-    engram_wkv: Exl3Linear | None = None     # local hash columns' input rows
+    engram_wkv: Exl3Linear | DenseLinear | None = None     # local hash columns' input rows
     engram_qk: torch.Tensor | None = None    # q_weight * k_weight [hc, d] f32
 
 

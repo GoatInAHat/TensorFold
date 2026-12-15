@@ -221,7 +221,7 @@ def _l2_tensors(model, lay, kind: str, nxt=None) -> list:
     if kind == "next" and nxt is not None:
         if not hasattr(nxt, "wq_a"):                                    # the head
             return [nxt.words]
-        engram = [nxt.engram_wkv.words] if nxt.engram_wkv is not None and model.engram is not None else []
+        engram = [_linear_storage(nxt.engram_wkv)] if nxt.engram_wkv is not None and model.engram is not None else []
         comp = [nxt.comp_wkv.words if nxt.comp_wkv is not None and nxt.ratio else None,
                 nxt.comp_wgate.words if nxt.comp_wgate is not None and nxt.ratio else None]
         return engram + [nxt.hc_attn[0], nxt.wq_a.words, nxt.wkv.words] + comp + [nxt.wq_b.words]
