@@ -222,8 +222,8 @@ def _l2_tensors(model, lay, kind: str, nxt=None) -> list:
         if not hasattr(nxt, "wq_a"):                                    # the head
             return [nxt.words]
         engram = [_linear_storage(nxt.engram_wkv)] if nxt.engram_wkv is not None and model.engram is not None else []
-        comp = [nxt.comp_wkv.words if nxt.comp_wkv is not None and nxt.ratio else None,
-                nxt.comp_wgate.words if nxt.comp_wgate is not None and nxt.ratio else None]
+        comp = [_linear_storage(nxt.comp_wkv) if nxt.comp_wkv is not None and nxt.ratio else None,
+                _linear_storage(nxt.comp_wgate) if nxt.comp_wgate is not None and nxt.ratio else None]
         return engram + [nxt.hc_attn[0], nxt.wq_a.words, nxt.wkv.words] + comp + [nxt.wq_b.words]
     return []
 
@@ -319,11 +319,18 @@ def mm(layer, x: torch.Tensor, out_dtype=BF16, ws: exl3_prefill.Workspace | None
 _WS = exl3_prefill.Workspace()
 
 
+def _dense(layer) -> bool:
+    """A dense matrix (weights.DenseLinear), not an EXL3 one."""
+
+    return hasattr(layer, "weight")
+
+
 def attn_in(lay, x: torch.Tensor, comp: bool = True, xh: list | None = None) -> tuple:
     """The projections of an attention block's input rows x: (wq_a bf16, wkv bf16, compressor wkv, compressor wgate),
     the compressor's (``comp`` and the layer has one) in its dtype (bf16 at ratio 1, fp32 else), else None. One grouped
     launch at decode sizes (``GROUPED``), else one ``mm`` each; the same bits either way. ``xh``: the group's input rows
-    already rotated (attn_in_rot's buffers, written by the mHC finish): no rotation launch."""
+    already rotated (attn_in_rot's buffers, written by the mHC finish): no rotation launch. A dense compressor matrix
+    (an EXL3 pack may keep it unquantized) stays out of the group and takes its own ``mm`` on x."""
 
     ck = comp and lay.comp_wkv is not None
     cg = ck and lay.comp_wgate is not None
@@ -332,8 +339,11 @@ def attn_in(lay, x: torch.Tensor, comp: bool = True, xh: list | None = None) -> 
         return (mm(lay.wq_a, x), mm(lay.wkv, x), mm(lay.comp_wkv, x, ck_dt) if ck else None,
                 mm(lay.comp_wgate, x, F32) if cg else None)
     group, dts = _attn_in_group(lay, ck, cg, ck_dt)
-    out = group.rotated(xh, out_dtypes=dts) if xh is not None else group([x] * len(dts), out_dtypes=dts)
-    return tuple(out) + (None,) * (4 - len(out))
+    out = iter(group.rotated(xh, out_dtypes=dts) if xh is not None else group([x] * len(dts), out_dtypes=dts))
+    qa, kv = next(out), next(out)
+    ckv = (mm(lay.comp_wkv, x, ck_dt) if _dense(lay.comp_wkv) else next(out)) if ck else None
+    cgate = (mm(lay.comp_wgate, x, F32) if _dense(lay.comp_wgate) else next(out)) if cg else None
+    return qa, kv, ckv, cgate
 
 
 def attn_in_rot(lay, n: int, device, comp: bool = True) -> tuple:
@@ -356,10 +366,10 @@ def _attn_in_group(lay, ck: bool, cg: bool, ck_dt) -> tuple:
         from tensorfold.cuda.exl3.linear import Exl3Group
 
         layers, dts = [lay.wq_a, lay.wkv], [BF16, BF16]
-        if ck:
+        if ck and not _dense(lay.comp_wkv):
             layers.append(lay.comp_wkv)
             dts.append(ck_dt)
-        if cg:
+        if cg and not _dense(lay.comp_wgate):
             layers.append(lay.comp_wgate)
             dts.append(F32)
         spec = (Exl3Group(layers), dts)
