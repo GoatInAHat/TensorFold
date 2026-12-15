@@ -424,6 +424,17 @@ class Weights:
     dspark: "DSparkWeights | None" = None
 
 
+# EXL3 v2+ quants (the 1214 2.9 bpw among them) name the DSpark Markov head's embed/head matrices
+# markov_w1/markov_w2; same shapes and meaning as the official checkpoint's.
+_MARKOV_EXL3 = {"embed": "markov_w1", "head": "markov_w2"}
+
+
+def markov_name(sh, last: str, part: str) -> str:
+    """The Markov head's `part` ("embed" or "head") tensor name, under either naming."""
+    name = f"{last}.markov_head.{part}.weight"
+    return name if name in sh else f"{last}.markov_head.{_MARKOV_EXL3[part]}.weight"
+
+
 @dataclass
 class DSparkWeights:
     blocks: list                  # Layer per stage (window-only attention, dspark_routed experts)
@@ -570,8 +581,8 @@ def _load(sh, cfg, model_dir, rank, world, n_layers, log, dspark, t0) -> Weights
 
         blocks = [load_block(sh, cfg, f"mtp.{j}", cfg.n_layers + j, rank, world, cfg.dspark_routed) for j in range(n)]
         w.dspark = DSparkWeights(blocks, linear(sh, "mtp.0.main_proj"), plain("mtp.0.main_norm.weight"),
-                                 plain(f"{last}.norm.weight"), plain(f"{last}.markov_head.embed.weight"),
-                                 plain(f"{last}.markov_head.head.weight"), plain(f"{last}.confidence_head.proj.weight"))
+                                 plain(f"{last}.norm.weight"), plain(markov_name(sh, last, "embed")),
+                                 plain(markov_name(sh, last, "head")), plain(f"{last}.confidence_head.proj.weight"))
         log(f"[tensorfold] rank {rank}: DSpark ({n} stages) loaded, {torch.cuda.memory_allocated() / 2**30:.1f} GiB")
     if sh.cache is not None:
         reading = sh.cache.reading
